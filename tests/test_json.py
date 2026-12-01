@@ -136,10 +136,10 @@ async def test_non_jsonb(bind):
         assert news.visits == 0
         with pytest.raises(TypeError, match="JSON is not supported"):
             await news.update(visits=10).apply()
-        assert news.visits == 10
+        assert news.visits == 0
         assert await news.select("visits").gino.scalar() == 0
         await news.update(profile=dict(visits=20)).apply()
-        assert news.visits == 10
+        assert news.visits == 20
         assert await news.select("visits").gino.scalar() == 20
     finally:
         await News.gino.drop()

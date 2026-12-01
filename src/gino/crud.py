@@ -1,3 +1,4 @@
+import copy
 import inspect
 import itertools
 import weakref
@@ -85,8 +86,8 @@ class UpdateRequest:
         self._instance = instance
         self._values = {}
         self._props = {}
-        self._literal = True
         self._locator = None
+        self._snapshot = None
         if instance.__table__ is not None:
             try:
                 self._locator = instance.lookup()
@@ -98,9 +99,28 @@ class UpdateRequest:
         self._values[key] = value
 
     def _set_prop(self, prop, value):
-        if isinstance(value, ClauseElement):
-            self._literal = False
         self._props[prop] = value
+
+    @staticmethod
+    def _is_literal(value):
+        return not isinstance(value, ClauseElement)
+
+    def _take_snapshot(self):
+        if self._snapshot is not None:
+            return
+        instance = self._instance
+        values_snapshot = copy.deepcopy(instance.__values__)
+        profile_snapshot = copy.deepcopy(instance.__profile__)
+
+        self._snapshot = (values_snapshot, profile_snapshot)
+
+    def _restore_snapshot(self):
+        if self._snapshot is None:
+            return
+        instance = self._instance
+        values_snapshot, profile_snapshot = self._snapshot
+        instance.__values__ = values_snapshot
+        instance.__profile__ = profile_snapshot
 
     async def apply(self, bind=None, timeout=DEFAULT):
         """
@@ -130,31 +150,41 @@ class UpdateRequest:
         for prop, value in self._props.items():
             value = prop.save(self._instance, value)
             updates = json_updates.setdefault(prop.prop_name, {})
-            if self._literal:
-                updates[prop.name] = value
-            else:
-                if isinstance(value, int):
-                    value = sa.cast(value, sa.BigInteger)
-                elif not isinstance(value, ClauseElement):
-                    value = sa.cast(value, sa.Unicode)
-                updates[sa.cast(prop.name, sa.Unicode)] = value
+            updates[prop.name] = value
         for prop_name, updates in json_updates.items():
             prop = getattr(cls, prop_name)
             from .dialects.asyncpg import JSONB as psql_JSONB
             from .dialects.aiomysql import JSON as mysql_JSON
 
             if isinstance(prop.type, psql_JSONB):
-                if self._literal:
+                # a single expression makes the whole JSON column non-literal,
+                # so every entry is cast to keep all parameters typed
+                literal = all(
+                    self._is_literal(self._props[json_prop])
+                    for json_prop in self._props
+                    if json_prop.prop_name == prop_name
+                )
+                if literal:
                     values[prop_name] = prop.concat(updates)
                 else:
+                    cast_updates = {}
+                    for name, value in updates.items():
+                        if isinstance(value, int):
+                            value = sa.cast(value, sa.BigInteger)
+                        elif not isinstance(value, ClauseElement):
+                            value = sa.cast(value, sa.Unicode)
+                        cast_updates[sa.cast(name, sa.Unicode)] = value
                     values[prop_name] = prop.concat(
-                        sa.func.jsonb_build_object(*itertools.chain(*updates.items()))
+                        sa.func.jsonb_build_object(
+                            *itertools.chain(*cast_updates.items())
+                        )
                     )
             elif isinstance(prop.type, mysql_JSON):
                 values[prop_name] = sa.func.json_merge_patch(
                     prop, sa.func.json_object(*itertools.chain(*updates.items()))
                 )
             else:
+                self._restore_snapshot()
                 raise TypeError(
                     "{} is not supported to update json "
                     "properties in Gino. Please consider using "
@@ -174,11 +204,56 @@ class UpdateRequest:
             )
             .execution_options(**opts)
         )
-        await _query_and_update(
-            bind, self._instance, clause, [getattr(cls, key) for key in values], opts
+        try:
+            await _query_and_update(
+                bind,
+                self._instance,
+                clause,
+                [getattr(cls, key) for key in values],
+                opts,
+            )
+        except BaseException:
+            self._restore_snapshot()
+            raise
+        # JSON columns overwritten as a whole (not through JSON properties) are
+        # re-read from the returned column values: only the cached properties
+        # hosted on those overwritten columns are recomputed, the rest of the
+        # in-memory profile stays intact
+        written_json_columns = set(self._values).intersection(
+            cls.__json_prop_names__
         )
-        for prop in self._props:
-            prop.reload(self._instance)
+        if written_json_columns:
+            profile = dict(self._instance.__profile__ or {})
+            # property-based updates keep their merged result even when the
+            # underlying column is also overwritten directly
+            saved_prop_names = {prop.name for prop in self._props}
+            rebuilt_keys = {
+                json_prop.name
+                for json_prop in cls.__dict__.values()
+                if isinstance(json_prop, json_support.JSONProperty)
+                and json_prop.prop_name in written_json_columns
+            }
+            self._instance.__profile__ = None
+            # recompute the overwritten columns from their new column values
+            for json_prop in cls.__dict__.values():
+                if (
+                    isinstance(json_prop, json_support.JSONProperty)
+                    and json_prop.name in rebuilt_keys
+                ):
+                    json_prop.get_profile(self._instance)
+            recomputed = self._instance.__profile__ or {}
+            # drop pending entries replaced by the new column values, unless
+            # they came from property-based updates in this same request
+            for name in rebuilt_keys:
+                if name in recomputed and name not in saved_prop_names:
+                    profile.pop(name, None)
+            if profile:
+                if self._instance.__profile__ is None:
+                    self._instance.__profile__ = {}
+                self._instance.__profile__.update(profile)
+        else:
+            for prop in self._props:
+                prop.reload(self._instance)
         return self
 
     def update(self, **values):
@@ -218,17 +293,15 @@ class UpdateRequest:
         for key, value in values.items():
             prop = cls.__dict__.get(key)
             if isinstance(prop, json_support.JSONProperty):
-                value_from = "__profile__"
                 method = self._set_prop
                 k = prop
             else:
-                value_from = "__values__"
                 method = self._set
                 k = key
-            if not isinstance(value, ClauseElement):
-                setattr(self._instance, key, value)
-                value = getattr(self._instance, value_from)[key]
+            self._take_snapshot()
             method(k, value)
+            if self._is_literal(value):
+                setattr(self._instance, key, value)
         return self
 
 
