@@ -21,6 +21,7 @@ from sqlalchemy.dialects.postgresql.base import (
 from sqlalchemy.sql import sqltypes
 
 from . import base
+from ..bakery import _compiled_fingerprint_matches, _result_fingerprint
 
 try:
     import click
@@ -34,6 +35,39 @@ except ImportError:
 
 JSON_COLTYPE = 114
 JSONB_COLTYPE = 3802
+
+_CACHED_STATEMENT_ERRORS = tuple(
+    cls
+    for cls in (
+        getattr(asyncpg, "InvalidCachedStatementError", None),
+        getattr(asyncpg, "OutdatedSchemaCacheError", None),
+    )
+    if cls is not None
+)
+
+
+def _is_cached_statement_error(error):
+    if isinstance(error, _CACHED_STATEMENT_ERRORS):
+        return True
+    sqlstate = getattr(error, "sqlstate", None) or getattr(error, "pgcode", None)
+    if sqlstate == "0A000":
+        message = str(error).lower()
+        if ("cached" in message and "plan" in message) or "result type" in message:
+            return True
+    original = getattr(error, "orig", None)
+    if original is not None and original is not error:
+        return _is_cached_statement_error(original)
+    cause = getattr(error, "__cause__", None)
+    if cause is not None and cause is not error:
+        return _is_cached_statement_error(cause)
+    return False
+
+
+def _get_statement_attributes(stmt):
+    try:
+        return stmt.get_attributes()
+    except TypeError:  # asyncpg <= 0.12.0
+        return ()
 
 
 class AsyncpgDBAPI(base.BaseDBAPI):
@@ -191,29 +225,113 @@ class DBAPICursor(base.DBAPICursor):
 
     async def execute_baked(self, baked_query, timeout, args, one):
         conn, timeout = await self._acquire(timeout)
+        pool = getattr(self._conn, "_pool", None)
+        if pool is not None:
+            await pool._ensure_baked(conn)
+
         stmt = conn.baked_queries.get(baked_query)
-        if stmt:
+        if stmt is not None:
             # work around prepared statement limit per connection acquisition
             # https://github.com/MagicStack/asyncpg/issues/190
             stmt._con_release_ctr = conn._pool_release_ctr
-        else:
-            if timeout:
-                before = time.monotonic()
-                stmt = await conn.prepare(baked_query.sql, timeout=timeout)
-                after = time.monotonic()
-                timeout -= after - before
+            if self._baked_stmt_is_stale(stmt, baked_query):
+                if pool is not None:
+                    pool.invalidate_baked_queries()
+                conn.baked_queries.clear()
+                stmt = None
+
+        if stmt is None:
+            if pool is not None:
+                stmt, timeout = await pool._prepare_baked(conn, baked_query, timeout)
+            else:
+                if timeout:
+                    before = time.monotonic()
+                    stmt = await conn.prepare(baked_query.sql, timeout=timeout)
+                    after = time.monotonic()
+                    timeout -= after - before
+                else:
+                    stmt = await conn.prepare(baked_query.sql)
+                baked_query._set_attributes(_get_statement_attributes(stmt))
+            conn.baked_queries[baked_query] = stmt
+            stmt._con_release_ctr = conn._pool_release_ctr
+
+        try:
+            rv = await self._fetch_baked(stmt, timeout, args, one)
+        except Exception as error:
+            if not _is_cached_statement_error(error):
+                raise
+
+            await self._invalidate_baked_query(pool, conn)
+            if not baked_query.is_read_only or self._in_transaction(conn):
+                raise
+
+            if pool is not None:
+                stmt, timeout = await pool._prepare_baked(conn, baked_query, timeout)
             else:
                 stmt = await conn.prepare(baked_query.sql)
+                baked_query._set_attributes(_get_statement_attributes(stmt))
             conn.baked_queries[baked_query] = stmt
+            stmt._con_release_ctr = conn._pool_release_ctr
+            rv = await self._fetch_baked(stmt, timeout, args, one)
 
+        self._attributes = _get_statement_attributes(stmt)
+        self._status = stmt.get_statusmsg()
+        await self._check_baked_result_shape(pool, conn, baked_query, rv)
+        return rv
+
+    @staticmethod
+    def _baked_stmt_is_stale(stmt, baked_query):
+        expected = baked_query.attributes
+        if expected is None:
+            return False
+        attributes = _result_fingerprint(_get_statement_attributes(stmt))
+        if attributes != expected:
+            return True
+        if not baked_query._compiled_attributes_match:
+            return False
+        return not _compiled_fingerprint_matches(
+            baked_query.compiled_attributes, attributes
+        )
+
+    @staticmethod
+    def _in_transaction(conn):
+        is_in_transaction = getattr(conn, "is_in_transaction", None)
+        if is_in_transaction is None:
+            return False
+        return is_in_transaction()
+
+    @staticmethod
+    async def _fetch_baked(stmt, timeout, args, one):
         if one:
             rv = await stmt.fetchrow(*args, timeout=timeout)
-            rv = [] if rv is None else [rv]
-        else:
-            rv = await stmt.fetch(*args, timeout=timeout)
-        self._attributes = stmt.get_attributes()
-        self._status = stmt.get_statusmsg()
-        return rv
+            return [] if rv is None else [rv]
+        return await stmt.fetch(*args, timeout=timeout)
+
+    @staticmethod
+    async def _check_baked_result_shape(pool, conn, baked_query, rows):
+        expected = baked_query.attributes
+        if not rows or expected is None:
+            return
+        keys = getattr(rows[0], "keys", None)
+        if keys is None:
+            return
+        if callable(keys):
+            keys = keys()
+        if tuple(str(key) for key in keys) == tuple(name for name, _ in expected):
+            return
+        await DBAPICursor._invalidate_baked_query(pool, conn)
+
+    @staticmethod
+    async def _invalidate_baked_query(pool, conn):
+        if pool is not None:
+            pool.invalidate_baked_queries()
+        conn.baked_queries.clear()
+        reload_schema_state = getattr(conn, "reload_schema_state", None)
+        if reload_schema_state is not None:
+            try:
+                await reload_schema_state()
+            except Exception:
+                pass
 
     @property
     def description(self):
@@ -232,16 +350,18 @@ class Pool(base.Pool):
         self._bakery = bakery
         self._init_hook = None
         self._prebake = prebake
+        self._generation = 0
 
     async def _init(self):
         args = self._kwargs.copy()
 
         class Connection(args.pop("connection_class", asyncpg.Connection)):
-            __slots__ = ("baked_queries",)
+            __slots__ = ("baked_queries", "baked_generation")
 
             def __init__(self, *pargs, **kwargs):
                 super().__init__(*pargs, **kwargs)
                 self.baked_queries = {}
+                self.baked_generation = None
 
         args.update(
             loop=self._loop,
@@ -263,17 +383,59 @@ class Pool(base.Pool):
 
     async def _bake(self, conn):
         if self._bakery:
-            for bq in self._bakery:
-                conn.baked_queries[bq] = await conn.prepare(bq.sql)
+            await self._bake_queries(conn)
         if self._init_hook:
             await self._init_hook(conn)
+
+    def invalidate_baked_queries(self):
+        self._generation += 1
+
+    async def _prepare_baked(self, conn, baked_query, timeout=None):
+        if timeout:
+            before = time.monotonic()
+            stmt = await conn.prepare(baked_query.sql, timeout=timeout)
+            after = time.monotonic()
+            timeout -= after - before
+        else:
+            stmt = await conn.prepare(baked_query.sql)
+
+        attributes = _result_fingerprint(_get_statement_attributes(stmt))
+        expected = baked_query.attributes
+        if expected is None:
+            baked_query._set_attributes(_get_statement_attributes(stmt))
+        elif attributes != expected:
+            baked_query._set_attributes(_get_statement_attributes(stmt))
+            self.invalidate_baked_queries()
+        return stmt, timeout
+
+    async def _bake_queries(self, conn):
+        raw_conn = getattr(conn, "_con", conn)
+        if self._bakery:
+            for bq in self._bakery:
+                stmt, _ = await self._prepare_baked(conn, bq)
+                raw_conn.baked_queries[bq] = stmt
+        raw_conn.baked_generation = self._generation
+
+    async def _ensure_baked(self, conn):
+        if not self._bakery:
+            return
+        raw_conn = getattr(conn, "_con", conn)
+        if getattr(raw_conn, "baked_generation", None) == self._generation:
+            return
+        raw_conn.baked_queries.clear()
+        if self._prebake:
+            await self._bake_queries(conn)
+        else:
+            raw_conn.baked_generation = self._generation
 
     @property
     def raw_pool(self):
         return self._pool
 
     async def acquire(self, *, timeout=None):
-        return await self._pool.acquire(timeout=timeout)
+        conn = await self._pool.acquire(timeout=timeout)
+        await self._ensure_baked(conn)
+        return conn
 
     async def release(self, conn):
         await self._pool.release(conn)

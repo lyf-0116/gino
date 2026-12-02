@@ -1,10 +1,182 @@
 import copy
 import inspect
+import re
 
 from sqlalchemy import text
 
 from .api import GinoExecutor, _PlaceHolder
 from .exceptions import UninitializedError, InitializedError
+
+
+_PG_TYPE_ALIASES = {
+    "smallint": "int2",
+    "int2": "int2",
+    "serial2": "int2",
+    "smallserial": "int2",
+    "integer": "int4",
+    "int": "int4",
+    "int4": "int4",
+    "serial": "int4",
+    "serial4": "int4",
+    "bigint": "int8",
+    "int8": "int8",
+    "bigserial": "int8",
+    "serial8": "int8",
+    "real": "float4",
+    "float4": "float4",
+    "double precision": "float8",
+    "float8": "float8",
+    "numeric": "numeric",
+    "decimal": "numeric",
+    "boolean": "bool",
+    "bool": "bool",
+    "character varying": "varchar",
+    "varchar": "varchar",
+    "character": "bpchar",
+    "char": "bpchar",
+    "bpchar": "bpchar",
+    "text": "text",
+    "bytea": "bytea",
+    "date": "date",
+    "time": "time",
+    "time without time zone": "time",
+    "timetz": "timetz",
+    "time with time zone": "timetz",
+    "timestamp": "timestamp",
+    "timestamp without time zone": "timestamp",
+    "timestamptz": "timestamptz",
+    "timestamp with time zone": "timestamptz",
+    "json": "json",
+    "jsonb": "jsonb",
+    "uuid": "uuid",
+    "inet": "inet",
+    "cidr": "cidr",
+    "macaddr": "macaddr",
+    "bit": "bit",
+    "varbit": "varbit",
+}
+
+_SA_TYPE_ALIASES = {
+    "smallinteger": "int2",
+    "integer": "int4",
+    "biginteger": "int8",
+    "string": "varchar",
+    "unicode": "varchar",
+    "unicodetext": "text",
+    "text": "text",
+    "boolean": "bool",
+    "float": "float8",
+    "numeric": "numeric",
+    "datetime": "timestamp",
+    "date": "date",
+    "time": "time",
+    "largebinary": "bytea",
+    "json": "json",
+    "jsonb": "jsonb",
+}
+
+_READ_ONLY_SQL = re.compile(
+    r"(?is)^\s*(?:(?:--[^\n]*\n)|(?:/\*.*?\*/)|\s)*([a-z]+)"
+)
+
+
+def _normalize_pg_type(name):
+    if name is None:
+        return None
+    name = str(name).strip().lower()
+    return _PG_TYPE_ALIASES.get(name, name)
+
+
+def _sa_type_key(type_):
+    visit_name = getattr(type_, "__visit_name__", None)
+    if visit_name is None:
+        return None
+    visit_name = visit_name.replace("_", "").lower()
+    if visit_name == "datetime" and getattr(type_, "timezone", False):
+        return "timestamptz"
+    if visit_name == "time" and getattr(type_, "timezone", False):
+        return "timetz"
+    return _SA_TYPE_ALIASES.get(visit_name)
+
+
+def _compiled_result_fingerprint(compiled):
+    if compiled is None:
+        return None
+
+    result_columns = getattr(compiled, "_result_columns", None)
+    if not result_columns:
+        return None
+
+    rv = []
+    for column in result_columns:
+        if isinstance(column, tuple):
+            name = column[1] if len(column) > 1 else column[0]
+            objects = column[2] if len(column) > 2 else None
+            type_ = column[3] if len(column) > 3 else None
+        else:
+            name = getattr(column, "name", None)
+            objects = getattr(column, "objects", None)
+            type_ = getattr(column, "type", None)
+        if not objects or getattr(objects[0], "table", None) is None:
+            return None
+        rv.append((str(name), _sa_type_key(type_)))
+    return tuple(rv)
+
+
+def _result_fingerprint(attributes):
+    if attributes is None:
+        return None
+
+    rv = []
+    for attribute in attributes:
+        if hasattr(attribute, "name") and hasattr(attribute, "type"):
+            name = attribute.name
+            type_ = attribute.type
+        elif isinstance(attribute, tuple) and len(attribute) >= 2:
+            name, type_ = attribute[0], attribute[1]
+        else:
+            name, type_ = attribute, None
+        type_name = getattr(type_, "name", None)
+        if type_name is None and isinstance(type_, tuple) and len(type_) >= 2:
+            type_name = type_[1]
+        rv.append((str(name), _normalize_pg_type(type_name)))
+    return tuple(rv)
+
+
+def _compiled_fingerprint_matches(compiled, attributes):
+    if compiled is None or attributes is None:
+        return True
+    if len(compiled) != len(attributes):
+        return False
+    for (compiled_name, compiled_type), (name, type_) in zip(compiled, attributes):
+        if compiled_name != name:
+            return False
+        if compiled_type is not None and type_ is not None:
+            if compiled_type != type_:
+                return False
+    return True
+
+
+def _sql_is_read_only(sql):
+    if not sql:
+        return False
+    match = _READ_ONLY_SQL.match(sql)
+    if match is None:
+        return False
+    keyword = match.group(1).upper()
+    if keyword == "EXPLAIN":
+        return "ANALYZE" not in sql[:256].upper()
+    return keyword in {"SELECT", "SHOW", "VALUES", "TABLE"}
+
+
+def _compiled_is_write(compiled, sql=None):
+    if compiled is not None:
+        for name in ("isinsert", "isupdate", "isdelete"):
+            if getattr(compiled, name, False):
+                return True
+        if not getattr(compiled, "isplaintext", False):
+            sql = sql or str(compiled)
+    return not _sql_is_read_only(sql)
 
 
 class BakedQuery(GinoExecutor):
@@ -28,9 +200,18 @@ class BakedQuery(GinoExecutor):
             self._hash = hash_
         self._compiled_sql = None
         self._sql = None
+        self._compiled_attributes = None
+        self._compiled_attributes_match = None
+        self._attributes = None
+        try:
+            sql = str(elem)
+        except Exception:
+            sql = None
+        self._is_write = _compiled_is_write(None, sql)
 
     def _set_sql(self, sql):
         self._sql = sql
+        self._is_write = _compiled_is_write(self._compiled_sql, sql)
 
     def _execute_on_connection(self, conn, multiparams, params):
         return conn._execute_baked_query(self, multiparams, params)
@@ -44,6 +225,8 @@ class BakedQuery(GinoExecutor):
 
     def __setitem__(self, key, value):
         self._compiled_sql = value
+        self._compiled_attributes = _compiled_result_fingerprint(value)
+        self._is_write = _compiled_is_write(value, self._sql)
 
     @property
     def compiled_sql(self):
@@ -54,6 +237,33 @@ class BakedQuery(GinoExecutor):
     def sql(self):
         """Internal API to get the compiled raw SQL."""
         return self._sql
+
+    @property
+    def compiled_attributes(self):
+        """Internal API to get the compiled result attribute fingerprint."""
+        return self._compiled_attributes
+
+    @property
+    def attributes(self):
+        """Internal API to get the last observed result attribute fingerprint."""
+        return self._attributes
+
+    @property
+    def is_read_only(self):
+        """Whether the baked statement can be safely replayed after invalidation."""
+        return self._is_write is False
+
+    def _set_attributes(self, attributes):
+        rv = _result_fingerprint(attributes)
+        if self._attributes is None:
+            if self._compiled_attributes is not None:
+                self._compiled_attributes_match = _compiled_fingerprint_matches(
+                    self._compiled_attributes, rv
+                )
+        elif rv != self._attributes:
+            self._compiled_attributes_match = False
+        self._attributes = rv
+        return rv
 
     @property
     def query(self):
@@ -99,6 +309,10 @@ class _ShadowBakedQuery(BakedQuery):
         super().__init__(bq.query, bq._metadata, hash(bq))
         self._compiled_sql = copy.copy(bq.compiled_sql)
         self._sql = bq._sql
+        self._compiled_attributes = bq._compiled_attributes
+        self._compiled_attributes_match = bq._compiled_attributes_match
+        self._attributes = bq._attributes
+        self._is_write = bq._is_write
 
     def execution_options(self, **kwargs):
         self._elem = self._elem.execution_options(**kwargs)

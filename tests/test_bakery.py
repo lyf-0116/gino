@@ -1,3 +1,4 @@
+import asyncpg
 import pytest
 import sqlalchemy
 
@@ -43,6 +44,8 @@ async def test(query, options, sa_engine, api, timeout):
         assert q in list(b)
         assert q.sql is None
         assert q.compiled_sql is None
+        assert q.compiled_attributes is None
+        assert q.attributes is None
 
         with pytest.raises(UninitializedError):
             q.bind.first()
@@ -67,6 +70,11 @@ async def test(query, options, sa_engine, api, timeout):
         for q in qs:
             assert q.sql is not None
             assert q.compiled_sql is not None
+            if q.compiled_sql.isplaintext:
+                assert q.compiled_attributes is None
+            else:
+                assert q.compiled_attributes is not None
+            assert q.is_read_only
 
             if api:
                 assert q.bind is e
@@ -86,6 +94,7 @@ async def test(query, options, sa_engine, api, timeout):
                 assert rv.id == uid
             else:
                 assert rv[0] == rv[User.id] == rv["id"] == uid
+            assert q.attributes is not None
 
             eq = q.execution_options(return_model=True, loader=User)
             assert eq is not q
@@ -94,6 +103,7 @@ async def test(query, options, sa_engine, api, timeout):
             assert eq in list(b)
             assert eq.sql == q.sql
             assert eq.compiled_sql is not q.compiled_sql
+            assert eq.attributes == q.attributes
 
             if api:
                 assert q.bind is e
@@ -140,6 +150,87 @@ async def test(query, options, sa_engine, api, timeout):
             await db.pop_bind().close()
         else:
             await e.close()
+
+
+async def test_baked_query_read_recovers_from_schema_change():
+    b = Bakery()
+    q = b.bake("SELECT * FROM gino_bakery_read WHERE id = :id")
+    e = await create_engine(PG_URL, bakery=b, min_size=1, max_size=1, prebake=False)
+
+    try:
+        async with e.acquire() as conn:
+            await conn.status(
+                "CREATE TEMP TABLE gino_bakery_read "
+                "(id serial PRIMARY KEY, val integer)"
+            )
+            await conn.status("INSERT INTO gino_bakery_read (val) VALUES (1)")
+            assert await conn.first(q, id=1) == (1, 1)
+
+            generation = e._pool._generation
+            await conn.status(
+                "ALTER TABLE gino_bakery_read ADD COLUMN extra text"
+            )
+            assert await conn.first(q, id=1) == (1, 1, None)
+            assert e._pool._generation > generation
+            assert await conn.first(q, id=1) == (1, 1, None)
+
+            await conn.status(
+                "ALTER TABLE gino_bakery_read ALTER COLUMN val TYPE bigint"
+            )
+
+            assert await conn.first(q, id=1) == (1, 1, None)
+            assert q.attributes == (
+                ("id", "int4"),
+                ("val", "int8"),
+                ("extra", "text"),
+            )
+    finally:
+        await e.close()
+
+
+async def test_baked_query_write_is_not_replayed():
+    b = Bakery()
+    q = b.bake(
+        "INSERT INTO gino_bakery_write (val) VALUES (:val) RETURNING id, val"
+    )
+    e = await create_engine(PG_URL, bakery=b, min_size=1, max_size=1, prebake=False)
+
+    try:
+        async with e.acquire() as conn:
+            await conn.status(
+                "CREATE TEMP TABLE gino_bakery_write "
+                "(id serial PRIMARY KEY, val integer)"
+            )
+            await conn.first(q, val=1)
+
+            await conn.status(
+                "ALTER TABLE gino_bakery_write ALTER COLUMN val TYPE bigint"
+            )
+
+            with pytest.raises(asyncpg.InvalidCachedStatementError):
+                await conn.first(q, val=2)
+            assert await conn.scalar("SELECT count(*) FROM gino_bakery_write") == 1
+
+            assert await conn.first(q, val=2) == (2, 2)
+            assert await conn.scalar("SELECT count(*) FROM gino_bakery_write") == 2
+    finally:
+        await e.close()
+
+
+async def test_baked_query_rebuilds_on_pool_generation():
+    b = Bakery()
+    q = b.bake("SELECT 1")
+    e = await create_engine(PG_URL, bakery=b, min_size=1, max_size=1)
+
+    try:
+        async with e.acquire() as conn:
+            before = conn.raw_connection.baked_queries[q]
+            e._pool.invalidate_baked_queries()
+            assert await conn.scalar(q) == 1
+            after = conn.raw_connection.baked_queries[q]
+            assert after is not before
+    finally:
+        await e.close()
 
 
 async def test_init_hooks():
